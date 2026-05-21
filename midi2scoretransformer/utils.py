@@ -1,6 +1,7 @@
 """Utilities for inference, including batched and chunked inference and postprocessing."""
 import warnings
 
+import pretty_midi
 import torch
 from muster import muster
 from score_transformer import score_similarity
@@ -55,13 +56,42 @@ def score_similarity_normalized(est, gt, full=False):
 
 
 
-def quantize_path(path, model, **kwargs):
+def _first_midi_tempo(path: str) -> float | None:
+    tempos = pretty_midi.PrettyMIDI(path).get_tempo_changes()[1]
+    if len(tempos) == 0:
+        return None
+    return float(tempos[0])
+
+
+def quantize_path(
+    path, model, bpm: float | None = None, derive_tempo: bool = True, **kwargs
+):
     """Quantize a midi file at `path` using the model `model`.
     The resulting score should be saved with makeNotation=False.
+
+    Parameters
+    ----------
+    path : str
+        Path to the MIDI file.
+    model
+        Trained model used for inference.
+    bpm : float | None
+        Optional constant tempo to write to the exported MusicXML. When omitted,
+        the first MIDI tempo is used as the initial tempo if available.
+    derive_tempo : bool
+        Whether to derive additional tempo markings from the alignment between
+        input MIDI onset times and predicted score offsets.
     """
     x = MultistreamTokenizer.tokenize_midi(path)
     y_hat = infer(x, model, **kwargs)
-    mxl = MultistreamTokenizer.detokenize_mxl(y_hat)
+    midi_sequence = MultistreamTokenizer.midi_to_list(path) if derive_tempo else None
+    if bpm is None:
+        bpm = _first_midi_tempo(path)
+    mxl = MultistreamTokenizer.detokenize_mxl(
+        y_hat,
+        midi_sequence=midi_sequence,
+        bpm=bpm,
+    )
     mxl = postprocess_score(mxl)
     return mxl
 

@@ -41,6 +41,64 @@ PARAMS = {
 }
 
 
+def _matching_midi_note_start(
+    midi_sequence: List[pretty_midi.Note],
+    pitch_stream,
+    index: int,
+    search_radius: int = 3,
+) -> float | None:
+    """Return the best nearby MIDI onset time for a predicted score note."""
+    if not midi_sequence or index >= len(midi_sequence):
+        return None
+
+    for distance in range(search_radius):
+        forward_index = min(index + distance, len(midi_sequence) - 1)
+        if midi_sequence[forward_index].pitch == pitch_stream[index]:
+            return float(midi_sequence[forward_index].start)
+
+        backward_index = max(index - distance, 0)
+        if midi_sequence[backward_index].pitch == pitch_stream[index]:
+            return float(midi_sequence[backward_index].start)
+
+    return float(midi_sequence[index].start)
+
+
+def _insert_alignment_tempo(
+    measure: stream.Measure,
+    local_offset: float,
+    score_offset: float,
+    midi_time: float | None,
+    tempo_state: dict[str, float],
+) -> None:
+    """Derive and insert BPM from adjacent score-offset/MIDI-time anchors."""
+    if midi_time is None:
+        return
+
+    previous_score_offset = tempo_state.get("score_offset")
+    previous_midi_time = tempo_state.get("midi_time")
+    if previous_score_offset is None or previous_midi_time is None:
+        tempo_state["score_offset"] = score_offset
+        tempo_state["midi_time"] = midi_time
+        return
+
+    score_delta = score_offset - previous_score_offset
+    time_delta = midi_time - previous_midi_time
+    if score_delta <= 0 or time_delta <= 0:
+        return
+
+    bpm = 60 * score_delta / time_delta
+    if not math.isfinite(bpm) or bpm <= 0:
+        return
+
+    previous_bpm = tempo_state.get("bpm")
+    if previous_bpm is None or abs(previous_bpm - bpm) >= 0.5:
+        measure.insert(opFrac(local_offset), tempo.MetronomeMark(number=float(bpm)))
+        tempo_state["bpm"] = bpm
+
+    tempo_state["score_offset"] = score_offset
+    tempo_state["midi_time"] = midi_time
+
+
 class MultistreamTokenizer:
     @staticmethod
     def midi_to_list(midi_path: str) -> List[pretty_midi.Note]:
@@ -384,7 +442,11 @@ class MultistreamTokenizer:
         return MultistreamTokenizer.bucket_mxl(mxl_streams)
 
     @staticmethod
-    def detokenize_mxl(token_dict: Dict[str, torch.Tensor], midi_sequence: List[pretty_midi.Note]|None= None) -> stream.Score:
+    def detokenize_mxl(
+        token_dict: Dict[str, torch.Tensor],
+        midi_sequence: List[pretty_midi.Note] | None = None,
+        bpm: float | None = None,
+    ) -> stream.Score:
         """Decode the token streams into a music21 stream that can be saved to musicxml.
         The surprising complexity comes from incompatibilities in music21's XML export.
         This function is tested such that saving and reloading the musicxml file should
@@ -395,6 +457,11 @@ class MultistreamTokenizer:
         token_dict : Dict[str, torch.Tensor]
             Dict of tensors of shape (n_notes, n_buckets) with keys "offset", "duration",
             "pitch", "velocity" and a padding tensor of shape (n_notes, ) with key "pad".
+        midi_sequence : List[pretty_midi.Note] | None
+            Optional input MIDI note sequence. When provided, note onset times are aligned
+            to predicted score offsets to derive playback tempo markings.
+        bpm : float | None
+            Optional constant tempo marking to insert at the start of the score.
 
         Returns
         -------
@@ -418,7 +485,9 @@ class MultistreamTokenizer:
         hand_stream = one_hot_unbucketing(token_dict["hand"][mask][:, :2], 0, 2, 3).numpy().astype(int)
 
         if midi_sequence is not None:
-            midi_sequence = [m for i, m in enumerate(midi_sequence) if mask[i]]
+            midi_sequence = [
+                m for i, m in enumerate(midi_sequence[: len(mask)]) if mask[i]
+            ]
         # fmt: on
         measures: list[list[stream.Measure]] = [[], []]
         active_voices_list: list[list[set[int]]] = [[], []]
@@ -429,10 +498,16 @@ class MultistreamTokenizer:
         for part in range(2):
             active_voices = set()
             m = stream.Measure(number=1)
+            if part == 0 and bpm is not None:
+                m.insert(0, tempo.MetronomeMark(number=float(bpm)))
             voices = [stream.Voice(id=str(i)) for i in range(1, 17)]
             previous_note_is_downbeat = True
             last_measure_duration = None
             last_keysignature = None
+            measure_start_offset = 0.0
+            tempo_state: dict[str, float] = {}
+            if bpm is not None:
+                tempo_state["bpm"] = float(bpm)
             for i in range(len(offset_stream)):
                 if db_config == Downbeat.MEASURE_NUMBER:
                     if downbeat_stream[i]:
@@ -455,6 +530,7 @@ class MultistreamTokenizer:
                             active_voices_list[part].append(active_voices)
                             active_voices = set()
                             voices = [stream.Voice(id=str(i)) for i in range(1, 17)]
+                            measure_start_offset += float(m.barDuration.quarterLength)
                             m = stream.Measure(m.number + 1)
                         previous_note_is_downbeat = True
                     else:
@@ -469,19 +545,17 @@ class MultistreamTokenizer:
                             and offset_stream[i + 1] <= offset_stream[i]
                         )
                     ):
-                        if midi_sequence is not None and i < len(midi_sequence):
-                            # If we have the input midi timings, we can use them to set the tempo
-                            # We first set tempo marks to track where their location `should` be
-                            # The inserted tempo marks therefore form (offset, time in seconds) pairs.
-                            for s in range(3):
-                                if midi_sequence[min(i+s, len(midi_sequence))].pitch == pitch_stream[i]:
-                                    m.insert(opFrac(offset_stream[i]), tempo.MetronomeMark(number=midi_sequence[min(i+s, len(midi_sequence))].start))
-                                    break
-                                elif midi_sequence[max(i-s, 0)].pitch == pitch_stream[i]:
-                                    m.insert(opFrac(offset_stream[i]), tempo.MetronomeMark(number=midi_sequence[max(i-s, 0)].start))
-                                    break
-                            else:
-                                m.insert(opFrac(offset_stream[i]), tempo.MetronomeMark(number=midi_sequence[i].start))
+                        if part == 0 and midi_sequence is not None:
+                            midi_time = _matching_midi_note_start(
+                                midi_sequence, pitch_stream, i
+                            )
+                            _insert_alignment_tempo(
+                                m,
+                                float(offset_stream[i]),
+                                measure_start_offset + float(offset_stream[i]),
+                                midi_time,
+                                tempo_state,
+                            )
                         for v in voices:
                             m.insert(0, v)
                         if db_config == Downbeat.MEASURE_LENGTH:
@@ -515,6 +589,7 @@ class MultistreamTokenizer:
                         active_voices_list[part].append(active_voices)
                         active_voices = set()
                         voices = [stream.Voice(id=str(i)) for i in range(1, 17)]
+                        measure_start_offset += float(duration)
                         m = stream.Measure(m.number + 1)
                 if keysignature_stream[i] != last_keysignature:
                     m.insert(0, key.KeySignature(keysignature_stream[i] - 7))
@@ -583,13 +658,15 @@ class MultistreamTokenizer:
                     v_new = find_suitable_voice(v - 1)
                     active_voices.add(v_new)
                     voices[v_new].insert(opFrac(offset_stream[i]), n)
-            if midi_sequence is not None and i < len(midi_sequence):
-                for s in range(3):
-                    if midi_sequence[max(i-s, 0)].pitch == pitch_stream[i]:
-                        m.insert(opFrac(offset_stream[i]), tempo.MetronomeMark(number=midi_sequence[max(i-s, 0)].start))
-                        break
-                else:
-                    m.insert(opFrac(offset_stream[i]), tempo.MetronomeMark(number=midi_sequence[i].start))
+            if part == 0 and midi_sequence is not None:
+                midi_time = _matching_midi_note_start(midi_sequence, pitch_stream, i)
+                _insert_alignment_tempo(
+                    m,
+                    float(offset_stream[i]),
+                    measure_start_offset + float(offset_stream[i]),
+                    midi_time,
+                    tempo_state,
+                )
             for v in voices:
                 m.insert(0, v)
             measures[part].append(m)
